@@ -7,14 +7,15 @@ exhaustion, the operation's sentinel, an exception, a ``with`` block, ``close`` 
 iteration is the one leak, reported by ``__del__`` (a ``ResourceWarning`` naming the URL) and reaped by the
 client's own close, exactly as a file's is. A stream that is never iterated at all is reported the same way.
 
-The parser is ``_internal/sse_parser.py``; this module decides what happens to what it yields. An event
-whose ``data`` equals the sentinel ends the stream and is never surfaced. An event the declared type
-rejects raises :class:`ResponseDecodeError` after the close, from pydantic's ``ValidationError`` -- exactly
-what a buffered body's rejection raises out of ``execute``; raised, not skipped, because a silently dropped
-event in a token stream is data loss the caller cannot see. A body the transport could not deliver raises
-:class:`SdkConnectionError` the same way. The bytes are taken as the transport delivers them,
-``iter_bytes(None)``, never re-chunked: a fixed chunk size would hold a twenty-byte event back until enough
-followed it.
+The parser is ``_internal/sse_parser.py``; this module decides what happens to what it yields. Each frame
+is handed whole to ``decode_frame``, the callable the decoder was built with, which decides what of the
+frame it decodes. An event whose ``data`` equals the sentinel ends the stream and is never surfaced. An
+event the declared type rejects raises :class:`ResponseDecodeError` after the close, from pydantic's
+``ValidationError`` -- exactly what a buffered body's rejection raises out of ``execute``; raised, not
+skipped, because a silently dropped event in a token stream is data loss the caller cannot see. A body the
+transport could not deliver raises :class:`SdkConnectionError` the same way. The bytes are taken as the
+transport delivers them, ``iter_bytes(None)``, never re-chunked: a fixed chunk size would hold a
+twenty-byte event back until enough followed it.
 
 A finalizer here only ever *reports*, never acts (ADR-0007): nothing is closed at GC time, and the
 consuming generator re-raises ``GeneratorExit`` without closing for the same reason."""
@@ -28,7 +29,7 @@ from typing import Generic, TypeVar
 from typing_extensions import Self
 
 from ._internal.redaction import redact_url
-from ._internal.sse_parser import SseParser
+from ._internal.sse_parser import SseFrame, SseParser
 from ._internal.urls import safe_url
 from .exceptions import ResponseDecodeError
 from .transport import AsyncHttpResponse, HttpResponse
@@ -39,7 +40,7 @@ T = TypeVar("T")
 class EventStream(Generic[T]):
     """An event stream whose body has not been read yet; iterate it to receive the events.
 
-    ``for chunk in stream`` yields each event's decoded ``data`` and closes the connection when the server
+    ``for chunk in stream`` yields each event, decoded, and closes the connection when the server
     ends the stream or the operation's sentinel arrives, so a loop run to the end leaks nothing::
 
         with client.streaming.create_chat_completion(request) as chunks:
@@ -54,9 +55,9 @@ class EventStream(Generic[T]):
     one connection from the transport's pool until it is closed, so many left open will make later
     requests wait on the pool."""
 
-    __slots__ = ("_closed", "_decode_data", "_method", "_parser", "_response", "_safe_url", "_sentinel", "_url")
+    __slots__ = ("_closed", "_decode_frame", "_method", "_parser", "_response", "_safe_url", "_sentinel", "_url")
 
-    def __init__(self, response: HttpResponse, decode_data: Callable[[str], T], sentinel: str | None) -> None:
+    def __init__(self, response: HttpResponse, decode_frame: Callable[[SseFrame], T], sentinel: str | None) -> None:
         # Total by design: this runs between the head arriving and the raw client returning, so a
         # raise here would leak the connection.
         self._response = response
@@ -67,7 +68,7 @@ class EventStream(Generic[T]):
         # The call, as every result and exception names it -- see FileResponse.
         self._method = response.method
         self._safe_url = safe_url(response.url)
-        self._decode_data = decode_data
+        self._decode_frame = decode_frame
         self._sentinel = sentinel
         self._parser = SseParser()
 
@@ -80,7 +81,7 @@ class EventStream(Generic[T]):
         ``__del__`` reports.
 
         Returns:
-            Each event's decoded ``data``, in order.
+            Each event, decoded, in order.
 
         Raises:
             ValueError: If the stream is already closed.
@@ -96,10 +97,10 @@ class EventStream(Generic[T]):
 
     def _consume(self) -> Iterator[T]:
         try:
-            for data in self._events():
-                if data == self._sentinel:
+            for frame in self._frames():
+                if frame.data == self._sentinel:
                     break
-                yield self._decode_data(data)
+                yield self._decode_frame(frame)
         except GeneratorExit:
             # Abandoned mid-iteration: deliberately left open. Closing here would run at GC time, and a
             # finalizer may report, never act (ADR-0007) -- __del__ warns, client.close() reaps.
@@ -121,7 +122,7 @@ class EventStream(Generic[T]):
             raise
         self.close()
 
-    def _events(self) -> Iterator[str]:
+    def _frames(self) -> Iterator[SseFrame]:
         # None, not a size: the transport's own delivery units, so an event is parsed the moment its
         # bytes arrive.
         for chunk in self._response.iter_bytes(None):
@@ -169,9 +170,11 @@ class AsyncEventStream(Generic[T]):
     ``loop.shutdown_asyncgens()``, where the ``ResourceWarning`` still fires but later and less usefully,
     and ``aclose`` must run on the loop that created the stream."""
 
-    __slots__ = ("_closed", "_decode_data", "_method", "_parser", "_response", "_safe_url", "_sentinel", "_url")
+    __slots__ = ("_closed", "_decode_frame", "_method", "_parser", "_response", "_safe_url", "_sentinel", "_url")
 
-    def __init__(self, response: AsyncHttpResponse, decode_data: Callable[[str], T], sentinel: str | None) -> None:
+    def __init__(
+        self, response: AsyncHttpResponse, decode_frame: Callable[[SseFrame], T], sentinel: str | None
+    ) -> None:
         # Total by design, and the URL captured and masked, as in the sync twin.
         self._response = response
         self._closed = False
@@ -179,7 +182,7 @@ class AsyncEventStream(Generic[T]):
         # The call, as every result and exception names it -- see FileResponse.
         self._method = response.method
         self._safe_url = safe_url(response.url)
-        self._decode_data = decode_data
+        self._decode_frame = decode_frame
         self._sentinel = sentinel
         self._parser = SseParser()
 
@@ -187,7 +190,7 @@ class AsyncEventStream(Generic[T]):
         """Iterate the events, closing when the stream ends; the twin of :meth:`EventStream.__iter__`.
 
         Returns:
-            Each event's decoded ``data``, in order.
+            Each event, decoded, in order.
 
         Raises:
             ValueError: If the stream is already closed.
@@ -201,10 +204,10 @@ class AsyncEventStream(Generic[T]):
 
     async def _consume(self) -> AsyncIterator[T]:
         try:
-            async for data in self._events():
-                if data == self._sentinel:
+            async for frame in self._frames():
+                if frame.data == self._sentinel:
                     break
-                yield self._decode_data(data)
+                yield self._decode_frame(frame)
         except GeneratorExit:
             # Abandoned mid-iteration: deliberately left open, as in the sync twin.
             raise
@@ -221,10 +224,10 @@ class AsyncEventStream(Generic[T]):
             raise
         await self.aclose()
 
-    async def _events(self) -> AsyncIterator[str]:
+    async def _frames(self) -> AsyncIterator[SseFrame]:
         async for chunk in self._response.aiter_bytes(None):
-            for data in self._parser.parse_chunk(chunk):
-                yield data
+            for frame in self._parser.parse_chunk(chunk):
+                yield frame
 
     async def aclose(self) -> None:
         """Release the connection. Idempotent, and every path that ends an iteration awaits it."""

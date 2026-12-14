@@ -66,12 +66,15 @@ def event_type_from_body(request_body: bytes, discriminator: str) -> str:
         The event type.
 
     Raises:
-        ValueError: If the body is not JSON, or the property is absent or not a string."""
+        ValueError: If the body is not JSON, is JSON but not an object, or the property is absent or not a
+            string."""
     try:
         parsed_body = parse_json(request_body)
     except ValueError as error:
         # parse_json words its failure for an HTTP response; this body is an inbound delivery's.
         raise ValueError("Event body is not valid JSON.") from error
+    if not isinstance(parsed_body, dict):
+        raise ValueError("Event payload carries no event type: it is not a JSON object.")
     event_type = parsed_body.get(discriminator)
     if not isinstance(event_type, str):
         raise ValueError(f"Event payload carries no event type: it has no string {discriminator!r} property.")

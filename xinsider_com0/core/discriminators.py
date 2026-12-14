@@ -87,7 +87,8 @@ class WireDiscriminator:
         # values may select one model; the first listed is the one a model instance routes and dumps through.
         tagged_arms: dict[str, type[Any]] = {}
         for arm in tagged:
-            variant, *metadata = get_args(arm)
+            # A bare class has no ``Annotated`` arguments at all, so it is its own variant.
+            variant, *metadata = get_args(arm) or (arm,)
             tag = next((item.tag for item in metadata if isinstance(item, Tag)), None)
             if tag is None:
                 raise TypeError(f"{variant!r} carries no Tag, so WireDiscriminator has no mapping value for it")
